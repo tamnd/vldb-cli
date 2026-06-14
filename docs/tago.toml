@@ -1,0 +1,10 @@
+title       = "vldb"
+baseURL     = "https://vldb-cli.tamnd.com/"
+description = "A command line for vldb."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/vldb-cli"
