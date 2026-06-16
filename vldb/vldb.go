@@ -1,52 +1,63 @@
 // Package vldb is the library behind the vldb command line:
-// the HTTP client, request shaping, and the typed data models for vldb.
-//
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// the HTTP client, request shaping, and the typed data models for VLDB
+// Endowment papers fetched from vldb.org/pvldb.
 package vldb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to vldb. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "vldb/dev (+https://github.com/tamnd/vldb-cli)"
+const DefaultUserAgent = "Mozilla/5.0 (compatible; vldb-cli/0.1; +https://github.com/tamnd/vldb-cli)"
 
-// Client talks to vldb over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config holds constructor parameters.
+type Config struct {
+	BaseURL   string
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
+	Rate      time.Duration
+	Retries   int
+	Timeout   time.Duration
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
+// DefaultConfig returns sensible defaults.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   "https://vldb.org",
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		Rate:      500 * time.Millisecond,
+		Retries:   3,
+		Timeout:   30 * time.Second,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client talks to vldb.org/pvldb over HTTP.
+type Client struct {
+	cfg        Config
+	httpClient *http.Client
+	mu         sync.Mutex
+	last       time.Time
+}
+
+// NewClient returns a Client with the given config.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:        cfg,
+		httpClient: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+func (c *Client) get(ctx context.Context, rawURL string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -54,27 +65,28 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			case <-time.After(backoff(attempt)):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		b, retry, err := c.do(ctx, rawURL)
 		if err == nil {
-			return body, nil
+			return b, nil
 		}
 		lastErr = err
 		if !retry {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, fmt.Errorf("get: %w", lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string) ([]byte, bool, error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
@@ -87,19 +99,20 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
 	}
 
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, true, err
 	}
 	return b, false, nil
 }
 
-// pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
@@ -111,4 +124,107 @@ func backoff(attempt int) time.Duration {
 		d = 5 * time.Second
 	}
 	return d
+}
+
+var nextDataRe = regexp.MustCompile(`<script id="__NEXT_DATA__" type="application/json">(.*?)</script>`)
+
+// List fetches papers for the given VLDB volume. limit=0 means all.
+func (c *Client) List(ctx context.Context, vol, limit int) ([]Paper, error) {
+	rawURL := fmt.Sprintf("%s/pvldb/volumes/%d", c.cfg.BaseURL, vol)
+	raw, err := c.get(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	return parseNextData(raw, vol, limit), nil
+}
+
+// Search searches papers in the given volume by title or authors (client-side).
+// limit=0 means all matches.
+func (c *Client) Search(ctx context.Context, query string, vol, limit int) ([]Paper, error) {
+	all, err := c.List(ctx, vol, 0)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(query)
+	var out []Paper
+	rank := 0
+	for _, p := range all {
+		if strings.Contains(strings.ToLower(p.Title), q) || strings.Contains(strings.ToLower(p.Authors), q) {
+			rank++
+			p.Rank = rank
+			out = append(out, p)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// Volumes returns a slice of all available PVLDB volumes, newest first.
+// Count is always 0 (not fetched); callers that need a count must call List.
+func Volumes() []Volume {
+	out := make([]Volume, len(AvailableVols))
+	for i, v := range AvailableVols {
+		out[i] = Volume{Vol: v, Year: v + 2006}
+	}
+	return out
+}
+
+func parseNextData(html []byte, vol, limit int) []Paper {
+	match := nextDataRe.FindSubmatch(html)
+	if match == nil {
+		return nil
+	}
+	var wrapper struct {
+		Props struct {
+			PageProps struct {
+				GroupedIssues map[string][]wirePaper `json:"groupedIssues"`
+			} `json:"pageProps"`
+		} `json:"props"`
+	}
+	if err := json.Unmarshal(match[1], &wrapper); err != nil {
+		return nil
+	}
+	gi := wrapper.Props.PageProps.GroupedIssues
+
+	// Sort issue keys numerically so papers come out in issue order.
+	var issues []int
+	for k := range gi {
+		n, _ := strconv.Atoi(k)
+		issues = append(issues, n)
+	}
+	sort.Ints(issues)
+
+	var out []Paper
+	rank := 0
+	for _, iss := range issues {
+		for _, w := range gi[strconv.Itoa(iss)] {
+			if strings.Contains(w.Title, "Front Matter") {
+				continue
+			}
+			rank++
+			if limit > 0 && rank > limit {
+				return out
+			}
+			page := ""
+			if w.StartPage > 0 {
+				page = fmt.Sprintf("%d-%d", w.StartPage, w.EndPage)
+			}
+			authors := w.Authors
+			if len([]rune(authors)) > 80 {
+				authors = string([]rune(authors)[:79]) + "…"
+			}
+			out = append(out, Paper{
+				Rank:    rank,
+				Vol:     vol,
+				Issue:   w.Issue,
+				Title:   w.Title,
+				Authors: authors,
+				Page:    page,
+				PDF:     w.PDF,
+			})
+		}
+	}
+	return out
 }
